@@ -1,11 +1,11 @@
+import os
 import unittest
-from pathlib import Path
 import torch
 import numpy as np
 from models.preprocess import make_processor
 from utils import load_config, demix, chunk_size, MODEL_TYPES
 
-ROOT = Path(__file__).resolve().parents[1]
+CONFIG_DIR = os.path.join(os.path.dirname(os.path.dirname(os.path.realpath(__file__))), 'configs')
 PRESETS = {
     'mdx23c': 'config_vocals_mdx23c.yaml',
     'segm_models': 'config_vocals_segm_models.yaml',
@@ -19,12 +19,12 @@ class SpectralTests(unittest.TestCase):
     def test_presets(self):
         self.assertEqual(set(MODEL_TYPES), set(PRESETS))
         for kind, name in PRESETS.items():
-            cfg = load_config(kind, ROOT/'configs'/name)
+            cfg = load_config(kind, os.path.join(CONFIG_DIR, name))
             self.assertGreater(chunk_size(cfg), 0)
             self.assertEqual(cfg.audio.sample_rate, 44100)
 
     def test_polarformer_shape_and_dc(self):
-        cfg = load_config('bs_polarformer', ROOT/'configs'/PRESETS['bs_polarformer'])
+        cfg = load_config('bs_polarformer', os.path.join(CONFIG_DIR, PRESETS['bs_polarformer']))
         proc = make_processor(cfg, 'bs_polarformer')
         audio = torch.randn(2, 2, 4096)
         features = proc.stft(audio)
@@ -41,7 +41,7 @@ class SpectralTests(unittest.TestCase):
         torch.testing.assert_close(proc.istft(mask), expected)
 
     def test_short_and_tail_chunks(self):
-        cfg = load_config('bs_polarformer', ROOT/'configs'/PRESETS['bs_polarformer'])
+        cfg = load_config('bs_polarformer', os.path.join(CONFIG_DIR, PRESETS['bs_polarformer']))
         cfg.inference.chunk_size = 4096
         cfg.inference.batch_size = 2
         def zero_mask(x):
