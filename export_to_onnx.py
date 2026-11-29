@@ -1,8 +1,8 @@
 """Export PyTorch checkpoints to spectral-core ONNX graphs."""
 import argparse
-from pathlib import Path
-from tempfile import TemporaryDirectory
+import os
 import torch
+from file_utils import temporary_directory
 from onnx_opset import DEFAULT_ONNX_OPSET_VERSION, require_onnx_support, require_opset
 from utils import MODEL_TYPES, load_config, load_core, chunk_size, warn_if_not_close
 from models.preprocess import make_processor
@@ -27,11 +27,11 @@ def export_model_to_onnx(config, model, model_type, output_path, opset_version=N
         raise ValueError(f'Unknown quantization: {quantization}')
     if optimization != 'safe':
         raise ValueError('Quantized export requires --optimization safe')
-    output_path = Path(output_path)
-    output_path.parent.mkdir(parents=True, exist_ok=True)
-    with TemporaryDirectory(dir=output_path.parent) as tmp:
-        fp32 = Path(tmp) / 'fp32.onnx'
-        optimized = Path(tmp) / 'optimized.onnx'
+    output_dir = os.path.dirname(output_path) or '.'
+    os.makedirs(output_dir, exist_ok=True)
+    with temporary_directory(output_dir) as tmp:
+        fp32 = os.path.join(tmp, 'fp32.onnx')
+        optimized = os.path.join(tmp, 'optimized.onnx')
         _export_fp32(config, model, model_type, fp32, opset_version, device, **options)
         optimize_graph(fp32, optimized, opset_version=opset_version)
         convert_precision(optimized, output_path, quantization=quantization, opset_version=opset_version)
@@ -42,8 +42,8 @@ def _export_fp32(config, model, model_type, output_path, opset_version, device, 
     import onnx
     import onnxruntime as ort
     polar = model_type == 'bs_polarformer'
-    output_path = str(output_path)
-    Path(output_path).parent.mkdir(parents=True, exist_ok=True)
+    output_path = os.fspath(output_path)
+    os.makedirs(os.path.dirname(output_path) or '.', exist_ok=True)
     model = model.to(device=device, dtype=torch.float32).eval()
     if shape_mode not in ('static', 'dynamic'):
         raise ValueError('shape_mode must be static or dynamic')

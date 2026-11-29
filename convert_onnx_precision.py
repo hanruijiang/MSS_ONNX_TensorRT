@@ -2,14 +2,14 @@
 import argparse
 from collections import Counter
 import logging
-from pathlib import Path
+import os
 import re
-from tempfile import TemporaryDirectory
 
 import numpy as np
 import onnx
 from onnx import TensorProto, helper, numpy_helper
 
+from file_utils import temporary_directory
 from onnx_opset import require_model_opset, require_onnx_support
 
 
@@ -210,13 +210,13 @@ def _quantize_linears(model, targets, bits, unique):
 
 def convert_precision(source, output, *, blocked_ops=(), blocked_nodes=(), fuse_attention=False,
                       quantization='none', opset_version=None):
-    source, output = Path(source), Path(output)
-    if source.resolve() == output.resolve():
+    source, output = os.fspath(source), os.fspath(output)
+    if os.path.realpath(source) == os.path.realpath(output):
         raise ValueError('Use a separate output path')
     if quantization != 'none' and quantization not in QUANTIZATION_BITS:
         raise ValueError(f'Unknown quantization: {quantization}')
     bits = QUANTIZATION_BITS.get(quantization)
-    model = onnx.load(str(source))
+    model = onnx.load(source)
     opset_version = require_model_opset(model, opset_version, 'Precision conversion input')
     require_onnx_support(opset_version)
     attention_allowed = opset_version >= ATTENTION_MIN_OPSET
@@ -331,15 +331,16 @@ def convert_precision(source, output, *, blocked_ops=(), blocked_nodes=(), fuse_
     require_model_opset(model, opset_version, 'Precision conversion output')
     model = onnx.shape_inference.infer_shapes(model)
     onnx.checker.check_model(model, full_check=bool(bits))
-    output.parent.mkdir(parents=True, exist_ok=True)
+    output_dir = os.path.dirname(output) or '.'
+    os.makedirs(output_dir, exist_ok=True)
     if bits:
-        with TemporaryDirectory(dir=output.parent) as tmp:
-            staged = Path(tmp) / 'quantized.onnx'
-            onnx.save(model, str(staged))
-            staged.replace(output)
+        with temporary_directory(output_dir) as tmp:
+            staged = os.path.join(tmp, 'quantized.onnx')
+            onnx.save(model, staged)
+            os.replace(staged, output)
         print(f'Quantized {len(targets)} feed-forward projections to INT{bits} (block size 64)')
     else:
-        onnx.save(model, str(output))
+        onnx.save(model, output)
     print(f'Mixed precision graph: {output}; {converted} FP16 compute nodes')
     if replacements:
         print(f'Fused {len(replacements)} FP16 Attention nodes')
