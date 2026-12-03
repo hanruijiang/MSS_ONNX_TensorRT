@@ -5,7 +5,6 @@ model:
   dim: 512
   depth: 12
   stereo: true
-  num_stems: 1
   time_transformer_depth: 1
   freq_transformer_depth: 1
   freqs_per_bands:
@@ -84,7 +83,5 @@ model:
 
 inference:
   chunk_size: 352800
-  stems:
-    - vocals
   batch_size: 4
   num_overlap: 2

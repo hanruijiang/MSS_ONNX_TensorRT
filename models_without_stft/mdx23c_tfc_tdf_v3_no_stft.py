@@ -72,13 +72,12 @@ class TFC_TDF(nn.Module):
 
 
 class TFC_TDF_net(nn.Module):
-    def __init__(self, config, num_target_instruments):
+    def __init__(self, config):
         super().__init__()
 
         norm = lambda c: nn.InstanceNorm2d(c, affine=True)
         act = nn.GELU()
 
-        self.num_target_instruments = num_target_instruments
         self.num_subbands = config.model.num_subbands
 
         dim_c = self.num_subbands * config.audio.num_channels * 2
@@ -115,7 +114,7 @@ class TFC_TDF_net(nn.Module):
         self.final_conv = nn.Sequential(
             nn.Conv2d(c + dim_c, c, 1, 1, 0, bias=False),
             act,
-            nn.Conv2d(c, self.num_target_instruments * dim_c, 1, 1, 0, bias=False)
+            nn.Conv2d(c, dim_c, 1, 1, 0, bias=False)
         )
 
     def forward(self, x):
@@ -145,10 +144,4 @@ class TFC_TDF_net(nn.Module):
 
         x = self.final_conv(torch.cat([mix, x], 1))
 
-        x = cws2cac(x, self.num_subbands)
-
-        if self.num_target_instruments > 1:
-            b, c, f, t = x.shape
-            x = x.reshape(b, self.num_target_instruments, -1, f, t)
-
-        return x
+        return cws2cac(x, self.num_subbands)

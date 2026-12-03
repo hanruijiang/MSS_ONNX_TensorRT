@@ -1,17 +1,35 @@
 """Shared Roformer network layers."""
+from itertools import accumulate, pairwise
+
 import torch
 from torch import nn, einsum
 from torch.nn import Module, ModuleList
 import torch.nn.functional as F
 from typing import Tuple
 from einops import rearrange
-from models_without_stft.bs_polarformer_no_stft import pope_attention
+
+
+def concat_in_groups(values, dim):
+    # Many backends bind one buffer per input, so bound each concatenation.
+    while len(values) > 8:
+        values = [torch.cat(values[start:start + 8], dim=dim) for start in range(0, len(values), 8)]
+    return torch.cat(values, dim=dim)
+
+
+def stack_in_groups(values, dim):
+    if len(values) <= 8:
+        return torch.stack(values, dim=dim)
+    return concat_in_groups([value.unsqueeze(dim) for value in values], dim=dim)
+
+
+def slice_bands(x, bounds):
+    torch._assert(x.shape[-1] == bounds[-1][1], 'Unexpected number of spectral features')
+    return tuple(x[..., start:stop] for start, stop in bounds)
 
 
 def rotary_tables(embed, length):
     positions = torch.arange(length, device=embed.freqs.device, dtype=embed.freqs.dtype)
     phase = (positions[:, None] / embed.interpolate_factor) * embed.freqs[None, :]
-    # Keep the time axis explicit for the TorchScript ONNX exporter.
     phase = torch.stack((phase, phase), dim=-1).reshape(length, 2 * phase.shape[-1])
     return phase.cos(), phase.sin()
 
@@ -42,12 +60,32 @@ class Attend(nn.Module):
         super().__init__()
         self.attn_dropout = nn.Dropout(dropout)
         self.use_matmul = False
+        self.num_bands = None
+
+    def _matmul_attention(self, q, k, v, scale):
+        sim = torch.matmul(q * scale, k.transpose(-1, -2))
+        return torch.matmul(self.attn_dropout(sim.softmax(dim=-1)), v)
+
+    def _time_attention(self, q, k, v, scale):
+        # Separate batch and band axes. Each band still attends over all frames.
+        q = q.unflatten(0, (-1, self.num_bands))
+        k = k.unflatten(0, (-1, self.num_bands))
+        v = v.unflatten(0, (-1, self.num_bands))
+        groups = []
+        for start in range(0, self.num_bands, 2):
+            stop = min(start + 2, self.num_bands)
+            context = self._matmul_attention(q[:, start:stop].flatten(0, 1),
+                                             k[:, start:stop].flatten(0, 1),
+                                             v[:, start:stop].flatten(0, 1), scale)
+            groups.append(context.unflatten(0, (-1, stop - start)))
+        return concat_in_groups(groups, dim=1).flatten(0, 1)
 
     def forward(self, q, k, v):
         scale = q.shape[-1] ** -0.5
+        if self.num_bands is not None:
+            return self._time_attention(q, k, v, scale)
         if self.use_matmul:
-            sim = torch.matmul(q * scale, k.transpose(-1, -2))
-            return torch.matmul(self.attn_dropout(sim.softmax(dim=-1)), v)
+            return self._matmul_attention(q, k, v, scale)
         sim = einsum('b h i d, b h j d -> b h i j', q, k) * scale
         attn = self.attn_dropout(sim.softmax(dim=-1))
         return einsum('b h i j, b h j d -> b h i d', attn, v)
@@ -93,15 +131,12 @@ class Attention(Module):
             dim_head=64,
             dropout=0.,
             rotary_embed=None,
-            pope_embed=None
     ):
         super().__init__()
         self.heads = heads
-        self.scale = dim_head ** -0.5
         dim_inner = heads * dim_head
 
         self.rotary_embed = rotary_embed
-        self.pope_embed = pope_embed
         self.attend = Attend(dropout=dropout)
 
         self.norm = RMSNorm(dim)
@@ -123,15 +158,12 @@ class Attention(Module):
             qkv, gates = self.to_qkv(x), self.to_gates(x)
         q, k, v = rearrange(qkv, 'b n (qkv h d) -> qkv b h n d', qkv=3, h=self.heads)
 
-        if self.pope_embed is not None:
-            out = pope_attention(q, k, v, self.pope_embed, self.scale)
+        if getattr(self.rotary_embed, 'export_rotary', False):
+            q, k = rotate(q, k, self.rotary_embed)
         else:
-            if getattr(self.rotary_embed, 'export_rotary', False):
-                q, k = rotate(q, k, self.rotary_embed)
-            else:
-                q = self.rotary_embed.rotate_queries_or_keys(q)
-                k = self.rotary_embed.rotate_queries_or_keys(k)
-            out = self.attend(q, k, v)
+            q = self.rotary_embed.rotate_queries_or_keys(q)
+            k = self.rotary_embed.rotate_queries_or_keys(k)
+        out = self.attend(q, k, v)
 
         out = out * rearrange(gates, 'b n h -> b h n 1').sigmoid()
 
@@ -152,7 +184,6 @@ class Transformer(Module):
             ff_mult=4,
             norm_output=True,
             rotary_embed=None,
-            pope_embed=None,
     ):
         super().__init__()
         self.layers = ModuleList([])
@@ -164,7 +195,6 @@ class Transformer(Module):
                 heads=heads,
                 dropout=attn_dropout,
                 rotary_embed=rotary_embed,
-                pope_embed=pope_embed
             )
 
             self.layers.append(ModuleList([
@@ -191,6 +221,7 @@ class BandSplit(Module):
     ):
         super().__init__()
         self.dim_inputs = dim_inputs
+        self.band_slices = tuple(pairwise(accumulate(dim_inputs, initial=0)))
         self.to_features = ModuleList([])
 
         for dim_in in dim_inputs:
@@ -202,14 +233,8 @@ class BandSplit(Module):
             self.to_features.append(net)
 
     def forward(self, x):
-        x = x.split(self.dim_inputs, dim=-1)
-
-        outs = []
-        for split_input, to_feature in zip(x, self.to_features):
-            split_output = to_feature(split_input)
-            outs.append(split_output)
-
-        return torch.stack(outs, dim=-2)
+        outs = [to_feature(band) for band, to_feature in zip(slice_bands(x, self.band_slices), self.to_features)]
+        return stack_in_groups(outs, dim=-2)
 
 
 def MLP(dim_in, dim_out, dim_hidden, num_hidden_layers):
@@ -251,12 +276,5 @@ class MaskEstimator(Module):
             self.to_freqs.append(mlp)
 
     def forward(self, x):
-        x = x.unbind(dim=-2)
-
-        outs = []
-
-        for band_features, mlp in zip(x, self.to_freqs):
-            freq_out = mlp(band_features)
-            outs.append(freq_out)
-
-        return torch.cat(outs, dim=-1)
+        outs = [mlp(x.select(-2, band)) for band, mlp in enumerate(self.to_freqs)]
+        return concat_in_groups(outs, dim=-1)

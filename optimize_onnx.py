@@ -12,9 +12,10 @@ def optimize_graph(source, output, *, opset_version=None):
     source, output = os.fspath(source), os.fspath(output)
     if os.path.realpath(source) == os.path.realpath(output):
         raise ValueError('Use a separate output path')
-    opset_version = require_model_opset(onnx.load(source, load_external_data=False), opset_version,
-                                        'ONNX optimization input')
+    graph = onnx.load(source, load_external_data=False)
+    opset_version = require_model_opset(graph, opset_version, 'Optimization input')
     require_onnx_support(opset_version)
+    del graph
     output_dir = os.path.dirname(output) or '.'
     os.makedirs(output_dir, exist_ok=True)
     with temporary_directory(output_dir) as tmp:
@@ -25,10 +26,8 @@ def optimize_graph(source, output, *, opset_version=None):
         # BASIC runs before EP partitioning: constant folding and redundant nodes.
         ort.InferenceSession(source, sess_options=opts, providers=['CPUExecutionProvider'])
         graph = onnx.load(intermediate)
-        try:
-            require_model_opset(graph, opset_version, 'ONNX BASIC output')
-        except ValueError as error:
-            print(f'Skipping ONNX BASIC optimization ({error})')
+        if require_model_opset(graph, None, 'ORT BASIC output') != opset_version:
+            print(f'Skipped ORT BASIC to preserve opset {opset_version}')
             graph = onnx.load(source)
         graph = onnx.shape_inference.infer_shapes(graph)
         onnx.checker.check_model(graph)
@@ -40,7 +39,7 @@ def main():
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument('--input', required=True)
     p.add_argument('--output', required=True)
-    p.add_argument('--opset_version', type=int, help='Expected ONNX opset (default: read from input)')
+    p.add_argument('--opset_version', type=int)
     args = p.parse_args()
     optimize_graph(args.input, args.output, opset_version=args.opset_version)
 

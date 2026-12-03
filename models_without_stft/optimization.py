@@ -1,10 +1,10 @@
-"""Spectral-core inference optimizations (adapted from MSST, MIT)."""
+"""Spectral-core export optimizations."""
 from collections import defaultdict
 
 import torch
 from torch import nn
 from torch.nn import functional as F
-from torch.nn.utils.fusion import fuse_conv_bn_eval
+from models_without_stft.roformer_common import concat_in_groups, slice_bands, stack_in_groups
 
 
 # Group equal-width bands to limit temporary activations.
@@ -50,7 +50,7 @@ class _BandGroup(nn.Module):
         self.linear = PackedLinear([net[1] for net in nets])
 
     def forward(self, splits):
-        x = torch.stack([splits[i] for i in self.indices])
+        x = stack_in_groups([splits[i] for i in self.indices], dim=0)
         gamma = self.gamma.reshape(self.gamma.shape[0], *([1] * (x.ndim - 2)), self.gamma.shape[1])
         x = F.normalize(x, dim=-1) * self.scale * gamma
         return self.linear(x)
@@ -60,18 +60,19 @@ class PackedBandSplit(nn.Module):
     def __init__(self, original, group_size=4):
         super().__init__()
         self.dim_inputs = original.dim_inputs
+        self.band_slices = original.band_slices
         self.groups = nn.ModuleList([
             _BandGroup(indices, [original.to_features[i] for i in indices])
             for indices in _groups(self.dim_inputs, group_size)
         ])
 
     def forward(self, x):
-        splits = x.split(self.dim_inputs, dim=-1)
+        splits = slice_bands(x, self.band_slices)
         outs = [None] * len(self.dim_inputs)
         for group in self.groups:
             for index, value in zip(group.indices, group(splits).unbind(0)):
                 outs[index] = value
-        return torch.stack(outs, dim=-2)
+        return stack_in_groups(outs, dim=-2)
 
 
 class _MaskGroup(nn.Module):
@@ -88,7 +89,7 @@ class _MaskGroup(nn.Module):
         self.net = nn.Sequential(*layers)
 
     def forward(self, bands):
-        return self.net(torch.stack([bands[i] for i in self.indices]))
+        return self.net(stack_in_groups([bands[i] for i in self.indices], dim=0))
 
 
 def _mask_signature(net):
@@ -107,12 +108,12 @@ class PackedMaskEstimator(nn.Module):
         ])
 
     def forward(self, x):
-        bands = x.unbind(dim=-2)
+        bands = tuple(x.select(-2, band) for band in range(self.num_bands))
         outs = [None] * self.num_bands
         for group in self.groups:
             for index, value in zip(group.indices, group(bands).unbind(0)):
                 outs[index] = value
-        return torch.cat(outs, dim=-1)
+        return concat_in_groups(outs, dim=-1)
 
 
 def _fuse_qkv_gate(attn):
@@ -127,25 +128,9 @@ def _fuse_qkv_gate(attn):
     del attn.to_gates
 
 
-def _fuse_sequential_bn(model):
-    """Fold adjacent Conv2d/BatchNorm2d pairs."""
-    total = 0
-    for parent in model.modules():
-        if not isinstance(parent, nn.Sequential) or type(parent).forward is not nn.Sequential.forward:
-            continue
-        keys = list(parent._modules)
-        for a, b in zip(keys, keys[1:]):
-            conv, bn = parent._modules[a], parent._modules[b]
-            if type(conv) is nn.Conv2d and type(bn) is nn.BatchNorm2d and bn.track_running_stats:
-                parent._modules[a] = fuse_conv_bn_eval(conv, bn)
-                parent._modules[b] = nn.Identity()
-                total += 1
-    return total
-
-
 @torch.no_grad()
 def optimize_model(model, model_type, *, mode='safe', group_size=4):
-    """Apply only inference-safe, ONNX-portable transforms after strict loading."""
+    """Pack compatible projections and remove dropout for ONNX export."""
     if mode not in ('off', 'safe'):
         raise ValueError(f'Unsupported optimization mode: {mode}')
     if group_size < 1:
@@ -154,13 +139,14 @@ def optimize_model(model, model_type, *, mode='safe', group_size=4):
         return model, []
     model.eval()
     report = []
-    if model_type in ('bs_roformer', 'mel_band_roformer', 'bs_polarformer'):
+    if model_type == 'bs_roformer':
         from models_without_stft.roformer_common import Attention, BandSplit, MaskEstimator
+        group_size = min(group_size, 8)
         count = 0
         for module in list(model.modules()):
             if type(module) is Attention:
                 _fuse_qkv_gate(module)
-                module.attend.use_matmul = module.pope_embed is None
+                module.attend.use_matmul = True
                 count += 1
         if count:
             report.append(f'QKV+Gate attention: {count}')
@@ -171,8 +157,6 @@ def optimize_model(model, model_type, *, mode='safe', group_size=4):
             if type(estimator) is MaskEstimator:
                 model.mask_estimators[i] = PackedMaskEstimator(estimator, group_size).eval()
         report.append(f'MaskEstimator heads: {len(model.mask_estimators)}')
-    if model_type == 'segm_models':
-        report.append(f'Conv-BN pairs fused: {_fuse_sequential_bn(model)}')
     count = 0
     for parent in list(model.modules()):
         for name, child in list(parent.named_children()):
@@ -189,15 +173,10 @@ def optimize_model(model, model_type, *, mode='safe', group_size=4):
 def prepare_positions(model, frames, *, static_time, precompute=True):
     """Prepare shared frequency-axis and optional time-axis position tables."""
     from models_without_stft.roformer_common import prepare_rotary
-    from models_without_stft.bs_polarformer_no_stft import prepare_pope
 
     bands = len(model.band_split.dim_inputs)
     lengths = (frames if static_time and precompute else None, bands if precompute else None)
     for transformer, length in zip(model.layers[0], lengths):
         attention = transformer.layers[0][0]
-        if attention.pope_embed is not None:
-            if length is not None:
-                prepare_pope(attention.pope_embed, length)
-        else:
-            prepare_rotary(attention.rotary_embed, length)
+        prepare_rotary(attention.rotary_embed, length)
 

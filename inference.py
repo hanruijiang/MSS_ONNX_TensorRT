@@ -1,6 +1,6 @@
-"""Vocal separation using ONNX Runtime spectral cores."""
+"""Separate music using ONNX Runtime spectral cores."""
 import argparse
-from pathlib import Path
+import os
 import librosa
 import numpy as np
 import soundfile as sf
@@ -61,18 +61,19 @@ def proc_folder(dict_args=None):
                         buffer_cache=args.webgpu_buffer_cache)
     batch = inference_batch_size(config, model)
     model.validate_shape(spectral_input_shape(config, args.model_type, chunk_size(config), batch))
-    output = Path(args.store_dir)
-    output.mkdir(parents=True, exist_ok=True)
+    output = args.store_dir
+    os.makedirs(output, exist_ok=True)
     rate = int(config.audio.get('sample_rate', 44100))
-    paths = sorted(p for p in Path(args.input_folder).iterdir() if p.is_file()
-                   and p.suffix.lower() in {'.wav','.flac','.mp3','.ogg','.m4a','.aac','.aiff'})
+    paths = sorted(os.path.join(args.input_folder, p) for p in os.listdir(args.input_folder)
+                   if os.path.isfile(os.path.join(args.input_folder, p))
+                   and os.path.splitext(p)[1].lower() in {'.wav','.flac','.mp3','.ogg','.m4a','.aac','.aiff'})
     if not paths:
         raise ValueError('No supported audio files found')
-    if len({p.stem for p in paths}) != len(paths):
+    if len({os.path.splitext(os.path.basename(p))[0] for p in paths}) != len(paths):
         raise ValueError('Input files must have unique stems to avoid overwriting outputs')
     written = []
     for path in paths:
-        mix, _ = librosa.load(str(path), sr=rate, mono=False)
+        mix, _ = librosa.load(path, sr=rate, mono=False)
         if mix.ndim == 1:
             mix = np.stack([mix, mix])
         if mix.shape[0] != 2:
@@ -86,18 +87,20 @@ def proc_folder(dict_args=None):
                          pbar=not args.disable_detailed_pbar)
         stems = separate(mix)
         if args.use_tta:
-            swapped, inverted = separate(mix[::-1].copy()), separate(-mix)
-            stems = {k: (v+swapped[k][::-1]-inverted[k])/3 for k,v in stems.items()}
+            swapped = separate(mix[::-1].copy())
+            inverted = separate(-mix)
+            stems = {name: (audio + swapped[name][::-1] - inverted[name]) / 3
+                     for name, audio in stems.items()}
         if norm:
-            stems = {k: denormalize_audio(v, norm) for k,v in stems.items()}
+            stems = {name: denormalize_audio(audio, norm) for name, audio in stems.items()}
         if args.extract_instrumental:
-            stems['instrumental'] = original-stems['vocals']
+            stems['instrumental'] = original - stems['vocals']
         for stem, audio in stems.items():
             ext = 'flac' if args.flac_file else 'wav'
-            target = output / f'{path.stem}_{stem}.{ext}'
+            target = os.path.join(output, f'{os.path.splitext(os.path.basename(path))[0]}_{stem}.{ext}')
             sf.write(target, audio.T, rate, subtype=args.pcm_type if args.flac_file else 'FLOAT')
-            written.append(str(target))
-        print(f'Processed {path.name}')
+            written.append(target)
+        print(f'Processed {os.path.basename(path)}')
     return written
 
 

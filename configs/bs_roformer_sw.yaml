@@ -1,11 +1,12 @@
 audio:
+  chunk_size: 588800
   sample_rate: 44100
 
 model:
   dim: 256
   depth: 12
   stereo: true
-  num_stems: 1
+  num_stems: 6
   time_transformer_depth: 1
   freq_transformer_depth: 1
   freqs_per_bands:
@@ -73,8 +74,8 @@ model:
     - 129
   dim_head: 64
   heads: 8
-  attn_dropout: 0.0
-  ff_dropout: 0.0
+  attn_dropout: 0.1
+  ff_dropout: 0.1
   dim_freqs_in: 1025
   stft_n_fft: 2048
   stft_hop_length: 512
@@ -83,10 +84,16 @@ model:
   mask_estimator_depth: 2
   mlp_expansion_factor: 4
 
+training:
+  instruments:
+  - bass
+  - drums
+  - other
+  - vocals
+  - guitar
+  - piano
+
 inference:
-  chunk_size: 882000
-  stems:
-    - vocals
   batch_size: 1
   num_overlap: 2
   normalize: false

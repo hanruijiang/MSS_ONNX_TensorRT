@@ -9,13 +9,17 @@ import numpy as np
 import onnx
 from onnx import TensorProto, helper, numpy_helper
 
-from file_utils import temporary_directory
+from file_utils import quantized_output_path, temporary_directory
 from onnx_opset import require_model_opset, require_onnx_support
 
 
 FP16_OPS = {'Conv', 'ConvTranspose', 'MatMul', 'Gemm', 'Gelu', 'Relu', 'Tanh', 'Sigmoid'}
-QUANTIZATION_BITS = {'ffn_int8': 8, 'ffn_int4': 4}
+QUANTIZATION_BITS = {'int8': 8, 'int4': 4}
+QUANTIZATION_BLOCK_SIZE = 64
 ATTENTION_MIN_OPSET = 23
+BOUNDED_ATTENTION_METADATA = 'mss.bounded_attention'
+ATTENTION_LAYOUT_OPS = {'Cast', 'Flatten', 'Gather', 'Identity', 'Reshape', 'Slice', 'Split',
+                        'Squeeze', 'Transpose', 'Unsqueeze'}
 
 
 def _matches(node, op):
@@ -26,8 +30,26 @@ def _attributes(node):
     return {attr.name: helper.get_attribute_value(attr) for attr in node.attribute}
 
 
+def _attention_matmuls(graph, producers):
+    for context in graph.node:
+        if not _matches(context, 'MatMul'):
+            continue
+        softmax = producers.get(context.input[0])
+        if not _matches(softmax, 'Softmax') or _attributes(softmax).get('axis', -1) not in (-1, 3):
+            continue
+        score = producers.get(softmax.input[0])
+        bias = None
+        if _matches(score, 'Add'):
+            a, b = score.input
+            if _matches(producers.get(b), 'MatMul'):
+                a, b = b, a
+            score, bias = producers.get(a), b
+        if _matches(score, 'MatMul'):
+            yield context, softmax, score, bias
+
+
 def _attention(graph, tensors, types, initializers, blocked_ops, blocked_nodes, unique):
-    """Match rank-four attention, including the optional MaxViT position bias."""
+    """Match rank-four attention with optional position bias."""
     producers = {name: node for node in graph.node for name in node.output}
     uses = Counter(name for node in graph.node for name in node.input)
     uses.update(value.name for value in graph.output)
@@ -42,31 +64,16 @@ def _attention(graph, tensors, types, initializers, blocked_ops, blocked_nodes, 
         return indices[values]
 
     replacements, removed = {}, set()
-    for context in graph.node:
-        if not _matches(context, 'MatMul'):
-            continue
+    for context, softmax, score, bias in _attention_matmuls(graph, producers):
         probability, value = context.input
-        softmax = producers.get(probability)
-        if not _matches(softmax, 'Softmax') or _attributes(softmax).get('axis', -1) not in (-1, 3):
-            continue
         logits = softmax.input[0]
-        score = producers.get(logits)
-        pattern = [softmax, context]
+        pattern = [softmax, context, score]
         intermediate = [probability, logits]
-        bias = []
-        if _matches(score, 'Add'):
-            a, b = score.input
-            if _matches(producers.get(b), 'MatMul'):
-                a, b = b, a
-            if types.get(b) != TensorProto.FLOAT:
+        if bias is not None:
+            if types.get(bias) != TensorProto.FLOAT:
                 continue
-            bias = [b]
-            pattern.append(score)
-            intermediate.append(a)
-            score = producers.get(a)
-        if not _matches(score, 'MatMul'):
-            continue
-        pattern.append(score)
+            pattern.append(producers[logits])
+            intermediate.append(score.output[0])
         query, transposed_key = score.input
         transpose = producers.get(transposed_key)
         direct = _matches(transpose, 'Transpose') and _attributes(transpose).get('perm') == [0, 1, 3, 2]
@@ -80,6 +87,15 @@ def _attention(graph, tensors, types, initializers, blocked_ops, blocked_nodes, 
         if any(types.get(name) != TensorProto.FLOAT or name not in tensors
                or len(tensors[name].shape.dim) != 4 for name in (query, key, value, context.output[0])):
             continue
+        if bias is not None:
+            bias_shape = initializers[bias].dims if bias in initializers else [
+                dim.dim_value for dim in tensors[bias].shape.dim
+            ]
+            lengths = (tensors[query].shape.dim[-2].dim_value,
+                       tensors[key].shape.dim[-2 if direct else -1].dim_value)
+            # ORT Attention requires both sequence axes of the mask to match.
+            if not all(lengths) or tuple(bias_shape[-2:]) != lengths:
+                continue
         query_dim = tensors[query].shape.dim[-1]
         value_dim = tensors[value].shape.dim[-1]
         query_width, value_width = query_dim.dim_value, value_dim.dim_value
@@ -106,11 +122,18 @@ def _attention(graph, tensors, types, initializers, blocked_ops, blocked_nodes, 
             crop = helper.make_node('Slice', [output, index((0,)), index((value_width,)), index((-1,))],
                                     context.output)
         # Q and K already include positional encoding and scaling.
-        attention = helper.make_node('Attention', [query, key, value, *bias], [output],
+        inputs = [query, key, value] if bias is None else [query, key, value, bias]
+        attention = helper.make_node('Attention', inputs, [output],
                                      name=context.name, scale=1.0, softmax_precision=TensorProto.FLOAT)
         replacements[context.output[0]] = (prefix, attention, crop)
         removed.update(intermediate)
     return replacements, removed
+
+
+def _matrix_linears(graph, weights):
+    return {node.output[0]: node for node in graph.node
+            if not node.domain and node.op_type in ('MatMul', 'Gemm')
+            and node.input[1] in weights and len(weights[node.input[1]].dims) == 2}
 
 
 def _linear_targets(graph):
@@ -122,14 +145,15 @@ def _linear_targets(graph):
         return '.tdf.' in scopes or '.mlp.' in scopes or bool(re.search(r"'layers\.[\w.]*\.net[.']", scopes))
 
     weights = {weight.name: weight for weight in graph.initializer}
-    linears = {node.output[0]: node for node in graph.node
-               if not node.domain and node.op_type in ('MatMul', 'Gemm')
-               and node.input[1] in weights and len(weights[node.input[1]].dims) == 2}
+    linears = _matrix_linears(graph, weights)
     targets = {name for name, node in linears.items() if in_feed_forward(node)}
-    # Find PolarFormer FFNs by the two projections around GELU.
+    # ORT can replace a static MatMul and bias with a Gemm wrapped in reshapes.
+    # Find feed-forward layers by the two projections around GELU in either form.
     producers = {name: node for node in graph.node for name in node.output}
     for name, down in linears.items():
         activation = down.input[0]
+        while _matches(producers.get(activation), 'Reshape'):
+            activation = producers[activation].input[0]
         if not (re.fullmatch(r'gelu(?:_\d+)?', activation) or _matches(producers.get(activation), 'Gelu')):
             continue
         pending, seen, upstream = [activation], set(), set()
@@ -141,6 +165,8 @@ def _linear_targets(graph):
             node = producers.get(value)
             if value in linears:
                 upstream.add(value)
+            elif _matches(node, 'Reshape'):
+                pending.append(node.input[0])
             elif node is not None and not node.domain and node.op_type in ('Add', 'Mul', 'Div', 'Erf', 'Gelu'):
                 pending.extend(node.input)
         if len(upstream) == 1:
@@ -152,21 +178,82 @@ def _linear_targets(graph):
     return targets
 
 
-def _quantize_linears(model, targets, bits, unique):
+def _attention_projection_targets(graph, weights):
+    """Find QKV and output projections by following the attention data flow."""
+    producers = {name: node for node in graph.node for name in node.output}
+    linears = _matrix_linears(graph, weights)
+    pending, context_outputs = [], set()
+    for context, _, score, _ in _attention_matmuls(graph, producers):
+        if score.input[1] not in weights and context.input[1] not in weights:
+            pending.extend((*score.input, context.input[1]))
+            context_outputs.add(context.output[0])
+    for node in graph.node:
+        if _matches(node, 'Attention'):
+            pending.extend(node.input[:3])
+            context_outputs.add(node.output[0])
+
+    targets, seen = set(), set()
+    while pending:
+        value = pending.pop()
+        if value in seen:
+            continue
+        seen.add(value)
+        node = producers.get(value)
+        if value in linears:
+            targets.add(value)
+        elif node is not None and not node.domain:
+            if node.op_type in ATTENTION_LAYOUT_OPS:
+                pending.append(node.input[0])
+            elif node.op_type in ('Add', 'Concat', 'Div', 'Mul', 'Neg', 'Sub'):
+                pending.extend(node.input)
+
+    # Follow the value path through head layout changes and optional gating.
+    for node in graph.node:
+        if node.domain or not any(name in context_outputs for name in node.input):
+            continue
+        if node.output[0] in linears and node.input[0] in context_outputs:
+            targets.add(node.output[0])
+        elif node.op_type == 'Mul' or (node.op_type in ATTENTION_LAYOUT_OPS and node.input[0] in context_outputs):
+            context_outputs.update(node.output)
+    return targets
+
+
+def _single_band_targets(graph, weights, tensors):
+    targets = set()
+    for node in graph.node:
+        if not _matches(node, 'MatMul'):
+            continue
+        weight = weights.get(node.input[1])
+        activation = tensors.get(node.input[0])
+        if (weight is None or len(weight.dims) != 3 or weight.dims[0] != 1
+                or activation is None or len(activation.shape.dim) != 3
+                or not re.fullmatch(r'mask_estimators\.\d+\.groups\.\d+\.net\.\d+\.weight', weight.name)):
+            continue
+        input_features = weight.dims[1]
+        blocks = (input_features + QUANTIZATION_BLOCK_SIZE - 1) // QUANTIZATION_BLOCK_SIZE
+        # Each INT8 block includes one FP16 scale per output channel.
+        if (input_features >= QUANTIZATION_BLOCK_SIZE
+                and blocks * (QUANTIZATION_BLOCK_SIZE + 2) < 2 * input_features):
+            targets.add(node.output[0])
+    return targets
+
+
+def _quantize_linears(model, targets, unique):
     from onnxruntime.quantization import QuantFormat
     from onnxruntime.quantization.matmul_nbits_quantizer import MatMulNBitsQuantizer
 
     graph = model.graph
     weights = {weight.name: weight for weight in graph.initializer}
-    nodes, selected = [], set()
+    nodes, selected, expected, squeezed = [], {}, {}, {}
     for node in graph.node:
-        target = node.output and node.output[0] in targets
-        if not target or node.op_type not in ('MatMul', 'Gemm'):
+        bits = targets.get(node.output[0]) if node.output else None
+        if bits is None or node.op_type not in ('MatMul', 'Gemm'):
             nodes.append(node)
             continue
         weight = weights[node.input[1]]
         if weight.data_type != TensorProto.FLOAT16:
             raise ValueError(f'Expected FP16 weight for {node.name}')
+        product = node.output[0]
         if node.op_type == 'Gemm':
             attrs = _attributes(node)
             if attrs.get('transA', 0) or attrs.get('alpha', 1.0) != 1.0 or attrs.get('beta', 1.0) != 1.0:
@@ -175,58 +262,76 @@ def _quantize_linears(model, targets, bits, unique):
             if attrs.get('transB', 0):
                 weight_name = unique(weight.name + '_transposed')
                 graph.initializer.append(numpy_helper.from_array(numpy_helper.to_array(weight).T, weight_name))
-            output = node.output[0]
+            output = product
             bias = node.input[2] if len(node.input) == 3 else ''
             product = unique(output + '_matmul') if bias else output
             nodes.append(helper.make_node('MatMul', [node.input[0], weight_name], [product], name=node.name))
             if bias:
                 nodes.append(helper.make_node('Add', [product, bias], [output]))
         else:
+            if len(weight.dims) == 3 and weight.dims[0] == 1:
+                if weight.name not in squeezed:
+                    weight_name = unique(weight.name + '_matrix')
+                    data = numpy_helper.to_array(weight)[0]
+                    graph.initializer.append(numpy_helper.from_array(data, weight_name))
+                    squeezed[weight.name] = weight_name
+                node.input[1] = squeezed[weight.name]
             nodes.append(node)
-        selected.add(node.name)
+        selected[node.name] = bits
+        expected[product] = bits
     if len(selected) != len(targets) or any(not name for name in selected):
-        raise ValueError('FFN quantization requires distinct named FP16 projections; check keep filters')
+        raise ValueError('Weight quantization requires distinct named FP16 projections; check keep filters')
     del graph.node[:]
     graph.node.extend(nodes)
-    quantizer = MatMulNBitsQuantizer(
-        model, bits=bits, block_size=64, is_symmetric=True, quant_format=QuantFormat.QOperator,
-        op_types_to_quantize=('MatMul',),
-        nodes_to_exclude=[node.name for node in nodes if node.op_type == 'MatMul' and node.name not in selected],
-    )
     logger = logging.getLogger(MatMulNBitsQuantizer.__module__)
     level = logger.level
     try:
         logger.setLevel(logging.WARNING)
-        quantizer.process()
+        for bits in sorted(set(selected.values())):
+            quantizer = MatMulNBitsQuantizer(
+                model, bits=bits, block_size=QUANTIZATION_BLOCK_SIZE, is_symmetric=True,
+                quant_format=QuantFormat.QOperator, op_types_to_quantize=('MatMul',),
+                nodes_to_exclude=[node.name for node in nodes
+                                  if node.op_type == 'MatMul' and selected.get(node.name) != bits],
+            )
+            quantizer.process()
+            model = quantizer.model.model
     finally:
         logger.setLevel(level)
-    model = quantizer.model.model
     quantized = [node for node in model.graph.node
                  if node.domain == 'com.microsoft' and node.op_type == 'MatMulNBits']
-    if len(quantized) != len(selected) or any(_attributes(node).get('bits') != bits for node in quantized):
-        raise ValueError(f'Unexpected INT{bits} projection coverage')
+    actual = {node.output[0]: _attributes(node).get('bits') for node in quantized}
+    if len(quantized) != len(expected) or actual != expected:
+        raise ValueError('Unexpected weight quantization coverage or bit width')
     return model
 
 
 def convert_precision(source, output, *, blocked_ops=(), blocked_nodes=(), fuse_attention=False,
-                      quantization='none', opset_version=None):
+                      quantization='none', ffn_only=False, opset_version=None):
     source, output = os.fspath(source), os.fspath(output)
-    if os.path.realpath(source) == os.path.realpath(output):
-        raise ValueError('Use a separate output path')
     if quantization != 'none' and quantization not in QUANTIZATION_BITS:
         raise ValueError(f'Unknown quantization: {quantization}')
     bits = QUANTIZATION_BITS.get(quantization)
+    if bits:
+        output = quantized_output_path(output, quantization, ffn_only=ffn_only)
+    if os.path.realpath(source) == os.path.realpath(output):
+        raise ValueError('Use a separate output path')
     model = onnx.load(source)
     opset_version = require_model_opset(model, opset_version, 'Precision conversion input')
     require_onnx_support(opset_version)
-    attention_allowed = opset_version >= ATTENTION_MIN_OPSET
-    if (fuse_attention or bits) and not attention_allowed:
-        print(f'Skipping ONNX Attention fusion for opset {opset_version} (requires {ATTENTION_MIN_OPSET} or later)')
+    bounded_attention = any(entry.key == BOUNDED_ATTENTION_METADATA and entry.value == '1'
+                            for entry in model.metadata_props)
+    try_fusion = (fuse_attention or bits) and not bounded_attention and opset_version >= ATTENTION_MIN_OPSET
+    if fuse_attention and not try_fusion:
+        if bounded_attention:
+            print('Skipped Attention fusion to preserve the portable BS-RoFormer graph')
+        else:
+            print(f'Skipped Attention fusion at opset {opset_version}')
         fuse_attention = False
-    if (fuse_attention or bits) and any(
+    if (try_fusion or bits) and any(
             attr.type in (onnx.AttributeProto.GRAPH, onnx.AttributeProto.GRAPHS)
             for node in model.graph.node for attr in node.attribute):
-        raise ValueError('Attention fusion and FFN quantization expect a flat graph')
+        raise ValueError('Attention fusion and weight quantization require a flat graph')
     model = onnx.shape_inference.infer_shapes(model)
     graph = model.graph
     initializers = {t.name: t for t in graph.initializer}
@@ -251,13 +356,20 @@ def convert_precision(source, output, *, blocked_ops=(), blocked_nodes=(), fuse_
         return name
 
     replacements, removed = {}, set()
-    if attention_allowed and (fuse_attention or bits) and 'Attention' not in blocked_ops:
+    if try_fusion and 'Attention' not in blocked_ops:
         replacements, removed = _attention(graph, tensors, types, initializers, blocked_ops, blocked, unique)
     if fuse_attention and not replacements:
         raise ValueError('No eligible attention found; use a safe FP32 export and check keep filters')
-    targets = _linear_targets(graph) if bits else set()
+    targets = dict.fromkeys(_linear_targets(graph), bits) if bits else {}
+    if bits and not ffn_only:
+        extra_targets = (_attention_projection_targets(graph, initializers)
+                         | _single_band_targets(graph, initializers, tensors))
+        for node in original_nodes:
+            if (node.output and node.output[0] in extra_targets
+                    and node.op_type in ops and node.name not in blocked):
+                targets.setdefault(node.output[0], 8)
     if bits and not targets:
-        raise ValueError('No eligible feed-forward projections found; use a safe FP32 export')
+        raise ValueError(f'No eligible projections for {quantization}; use a compatible safe FP32 export')
 
     def as_half(name):
         if name not in half:
@@ -272,7 +384,7 @@ def convert_precision(source, output, *, blocked_ops=(), blocked_nodes=(), fuse_
         return half[name]
 
     converted = 0
-    quantized_outputs = set()
+    quantized_outputs = {}
     for node in original_nodes:
         if node.output and node.output[0] in removed:
             continue
@@ -304,7 +416,7 @@ def convert_precision(source, output, *, blocked_ops=(), blocked_nodes=(), fuse_
             crop.output[0] = target
             nodes.append(crop)
         if out in targets:
-            quantized_outputs.add(target)
+            quantized_outputs[target] = targets[out]
         half[out] = target
         nodes.append(helper.make_node('Cast', [target], [out], to=TensorProto.FLOAT))
         generated_casts.add(out)
@@ -326,8 +438,8 @@ def convert_precision(source, output, *, blocked_ops=(), blocked_nodes=(), fuse_
     del graph.value_info[:]
     if bits:
         if len(quantized_outputs) != len(targets):
-            raise ValueError('FFN quantization requires FP16 projections; check keep filters')
-        model = _quantize_linears(model, quantized_outputs, bits, unique)
+            raise ValueError(f'{quantization} requires the selected FP16 projections; check keep filters')
+        model = _quantize_linears(model, quantized_outputs, unique)
     require_model_opset(model, opset_version, 'Precision conversion output')
     model = onnx.shape_inference.infer_shapes(model)
     onnx.checker.check_model(model, full_check=bool(bits))
@@ -338,29 +450,33 @@ def convert_precision(source, output, *, blocked_ops=(), blocked_nodes=(), fuse_
             staged = os.path.join(tmp, 'quantized.onnx')
             onnx.save(model, staged)
             os.replace(staged, output)
-        print(f'Quantized {len(targets)} feed-forward projections to INT{bits} (block size 64)')
+        counts = Counter(targets.values())
+        summary = ', '.join(f'{count} INT{width}' for width, count in sorted(counts.items()))
+        print(f'{quantization}: quantized {summary} projections (block size {QUANTIZATION_BLOCK_SIZE})')
     else:
         onnx.save(model, output)
     print(f'Mixed precision graph: {output}; {converted} FP16 compute nodes')
     if replacements:
         print(f'Fused {len(replacements)} FP16 Attention nodes')
+    return output
 
 
 def main():
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument('--input', required=True)
-    p.add_argument('--output', required=True)
-    p.add_argument('--opset_version', type=int, help='Expected ONNX opset (default: read from input)')
+    p.add_argument('--output', required=True, help='Output path with a suffix applied when quantizing')
+    p.add_argument('--opset_version', type=int)
     p.add_argument('--keep_op', action='append', default=[])
     p.add_argument('--keep_node', action='append', default=[])
     p.add_argument('--fuse_attention', action='store_true',
-                   help='Fuse compatible attention for CUDA (requires ONNX opset 23 support)')
+                   help='Fuse attention for CUDA on opset 23 or later')
     p.add_argument('--quantization', choices=('none', *QUANTIZATION_BITS), default='none',
-                   help='Apply INT8/INT4 feed-forward weight quantization and fuse compatible attention')
+                   help='Quantize eligible feed-forward, attention and single-band mask projection weights')
+    p.add_argument('--ffn_only', action='store_true', help='Quantize only feed-forward weights')
     args = p.parse_args()
     convert_precision(args.input, args.output, blocked_ops=args.keep_op, blocked_nodes=args.keep_node,
                       fuse_attention=args.fuse_attention, quantization=args.quantization,
-                      opset_version=args.opset_version)
+                      ffn_only=args.ffn_only, opset_version=args.opset_version)
 
 
 if __name__ == '__main__':

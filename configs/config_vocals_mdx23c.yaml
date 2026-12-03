@@ -18,8 +18,5 @@ model:
 
 inference:
   chunk_size: 261120
-  stems:
-    - vocals
-    - other
   batch_size: 1
   num_overlap: 4

@@ -1,6 +1,8 @@
 """Native WebGPU sessions and reusable device buffers."""
 from threading import Lock
 
+import numpy as np
+
 _registration_lock = Lock()
 
 
@@ -38,7 +40,7 @@ def _static_shape(meta):
         return shape
 
 
-def create_binding(session, inp, out, dtypes, *, capture):
+def create_binding(session, inp, out, *, capture):
     input_shape, output_shape = _static_shape(inp), _static_shape(out)
     if not input_shape or not output_shape:
         if capture:
@@ -46,19 +48,19 @@ def create_binding(session, inp, out, dtypes, *, capture):
         return None
     if not hasattr(session, 'create_ortvalue_from_shape_and_type'):
         if capture:
-            raise RuntimeError('WebGPU graph capture requires ONNX Runtime with session-owned OrtValue support')
+            raise RuntimeError('WebGPU graph capture requires session-owned OrtValue support')
         return None
-    return StaticBinding(session, inp, out, dtypes, input_shape, output_shape)
+    return StaticBinding(session, inp, out, input_shape, output_shape)
 
 
 class StaticBinding:
     """One session-owned device input/output allocation per static spectral core."""
-    def __init__(self, session, inp, out, dtypes, input_shape, output_shape):
+    def __init__(self, session, inp, out, input_shape, output_shape):
         self.session = session
         self._lock = Lock()
         allocate = session.create_ortvalue_from_shape_and_type
-        self.input_value = allocate(input_shape, dtypes[inp.type], 'webgpu', 0)
-        self.output_value = allocate(output_shape, dtypes[out.type], 'webgpu', 0)
+        self.input_value = allocate(input_shape, np.float32, 'webgpu', 0)
+        self.output_value = allocate(output_shape, np.float32, 'webgpu', 0)
         self.binding = session.io_binding()
         self.binding.bind_ortvalue_input(inp.name, self.input_value)
         self.binding.bind_ortvalue_output(out.name, self.output_value)

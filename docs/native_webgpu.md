@@ -4,8 +4,7 @@ PyTorch FP32 STFT → ONNX spectral core → FP32 mask application / iSTFT.
 
 ## Export and optimization
 
-Install `requirements-export.txt`, the model dependencies in README, and a compatible
-`onnxruntime` / `onnxruntime-ep-webgpu` pair.
+Install the WebGPU and export dependencies listed in the [README](../README.md#installation).
 
 ```sh
 python export_to_onnx.py --model_type bs_roformer \
@@ -18,22 +17,18 @@ python optimize_onnx.py --input weights/bs_safe_fp32.onnx --output weights/bs_op
 python convert_onnx_precision.py --input weights/bs_optimized_fp32.onnx --output weights/bs_optimized_fp16.onnx
 ```
 
-- `--optimization off|safe`: safe packs bands and mask estimators, merges Roformer
-  QKV and gate projections, folds Segm Conv-BN pairs, removes dropout and
-  precomputes fixed RoPE/PoPE tables.
-- `--group_size`: maximum equal-shape bands per packed MatMul (default 4).
-- `--shape_mode static|dynamic`: static shapes for graph capture; dynamic batch for
-  all models and dynamic time for Roformers. Dynamic PolarFormer traces with
-  example batch 2–16 (default 2).
-- `--chunk_size`, `--batch_size`: export dimensions. Convolution models require
-  chunk lengths compatible with their encoder/decoder strides and windows.
+- `--optimization safe` packs BS Roformer bands and mask estimators, merges QKV and gate projections, and precomputes fixed RoPE tables.
+- `--group_size` sets the maximum packed group size. It defaults to 4 and is capped at 8.
+- `--shape_mode static` sets fixed graph dimensions for capture. Dynamic export supports batch for MDX23C and BS Roformer, and time for BS Roformer.
+- `--chunk_size` and `--batch_size` set the export dimensions. MDX23C chunk sizes must match the encoder and decoder strides.
 
-ORT BASIC performs constant folding and graph cleanup, followed by ONNX shape
-inference. Native WebGPU can apply additional session-level fusions and layout optimizations.
+`optimize_onnx.py` applies ORT BASIC and ONNX shape inference.
 
 Mixed precision converts Conv, ConvTranspose, MatMul, Gemm, bias additions and
 selected activation kernels to FP16. Graph I/O, normalization, softmax and the
 position tables remain FP32. Use `--keep_op` or `--keep_node` to keep selected compute kernels in FP32.
+
+See the [precision guide](inference.md#precision-conversion-and-weight-quantization) for weight quantization options.
 
 ## Inference
 
@@ -63,9 +58,6 @@ python benchmark_webgpu.py --model_type bs_roformer \
   --provider webgpu --graph_capture --batch_size 1
 ```
 
-Reports warm p50/p95 core latency including GPU transfers and compares the
-spectral and reconstructed waveform outputs with FP32. Compare chunk size, batch
-size, precision, capture and NCHW/NHWC on the target adapter. Use `--profile`
-to inspect attention kernels, layout transforms and CPU fallback in the ORT profile.
+The benchmark reports warm p50/p95 core latency including GPU transfers, and compares spectral and waveform outputs against the reference graph. `--profile` saves an ORT profile.
 
 [Native WebGPU EP](https://onnxruntime.ai/docs/execution-providers/WebGPU-ExecutionProvider.html)
