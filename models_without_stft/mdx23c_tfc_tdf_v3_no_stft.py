@@ -1,35 +1,7 @@
+"""MDX23C spectral core."""
 import torch
 import torch.nn as nn
-import torch.nn.functional as F
-from functools import partial
-from utils import prefer_target_instrument
-
-
-def get_norm(norm_type):
-    def norm(c, norm_type):
-        if norm_type == 'BatchNorm':
-            return nn.BatchNorm2d(c)
-        elif norm_type == 'InstanceNorm':
-            return nn.InstanceNorm2d(c, affine=True)
-        elif 'GroupNorm' in norm_type:
-            g = int(norm_type.replace('GroupNorm', ''))
-            return nn.GroupNorm(num_groups=g, num_channels=c)
-        else:
-            return nn.Identity()
-
-    return partial(norm, norm_type=norm_type)
-
-
-def get_act(act_type):
-    if act_type == 'gelu':
-        return nn.GELU()
-    elif act_type == 'relu':
-        return nn.ReLU()
-    elif act_type[:3] == 'elu':
-        alpha = float(act_type.replace('elu', ''))
-        return nn.ELU(alpha)
-    else:
-        raise Exception
+from models_without_stft.spectral_common import cac2cws, cws2cac
 
 
 class Upscale(nn.Module):
@@ -63,7 +35,7 @@ class TFC_TDF(nn.Module):
         super().__init__()
 
         self.blocks = nn.ModuleList()
-        for i in range(l):
+        for _ in range(l):
             block = nn.Module()
 
             block.tfc1 = nn.Sequential(
@@ -102,12 +74,10 @@ class TFC_TDF(nn.Module):
 class TFC_TDF_net(nn.Module):
     def __init__(self, config):
         super().__init__()
-        self.config = config
 
-        norm = get_norm(norm_type=config.model.norm)
-        act = get_act(act_type=config.model.act)
+        norm = lambda c: nn.InstanceNorm2d(c, affine=True)
+        act = nn.GELU()
 
-        self.num_target_instruments = len(prefer_target_instrument(config))
         self.num_subbands = config.model.num_subbands
 
         dim_c = self.num_subbands * config.audio.num_channels * 2
@@ -144,26 +114,12 @@ class TFC_TDF_net(nn.Module):
         self.final_conv = nn.Sequential(
             nn.Conv2d(c + dim_c, c, 1, 1, 0, bias=False),
             act,
-            nn.Conv2d(c, self.num_target_instruments * dim_c, 1, 1, 0, bias=False)
+            nn.Conv2d(c, dim_c, 1, 1, 0, bias=False)
         )
-
-    def cac2cws(self, x):
-        k = self.num_subbands
-        b, c, f, t = x.shape
-        x = x.reshape(b, c, k, f // k, t)
-        x = x.reshape(b, c * k, f // k, t)
-        return x
-
-    def cws2cac(self, x):
-        k = self.num_subbands
-        b, c, f, t = x.shape
-        x = x.reshape(b, c // k, k, f, t)
-        x = x.reshape(b, c // k, f * k, t)
-        return x
 
     def forward(self, x):
 
-        mix = x = self.cac2cws(x)
+        mix = x = cac2cws(x, self.num_subbands)
 
         first_conv_out = x = self.first_conv(x)
 
@@ -188,10 +144,4 @@ class TFC_TDF_net(nn.Module):
 
         x = self.final_conv(torch.cat([mix, x], 1))
 
-        x = self.cws2cac(x)
-
-        if self.num_target_instruments > 1:
-            b, c, f, t = x.shape
-            x = x.reshape(b, self.num_target_instruments, -1, f, t)
-
-        return x
+        return cws2cac(x, self.num_subbands)

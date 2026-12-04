@@ -1,245 +1,135 @@
-import torch
-import torch.nn as nn
-from typing import Dict, Any, Union
-import onnxruntime
-import onnx
-import numpy as np
+"""Export PyTorch checkpoints to spectral-core ONNX graphs."""
 import argparse
 import os
-from utils import get_model_from_config, load_start_checkpoint
-from models.preprocess import STFT, HTDemucs_processor, BS_roformer_processor, Mel_band_roformer_processor
-import warnings
-warnings.filterwarnings("ignore")
+import torch
+from file_utils import temporary_directory
+from onnx_opset import DEFAULT_ONNX_OPSET_VERSION, require_onnx_support, require_opset
+from utils import MODEL_TYPES, load_config, load_core, chunk_size
+from models.preprocess import make_processor
+from models_without_stft.optimization import optimize_model, prepare_positions
 
-class ModelExporter:
-    def __init__(self, config: Dict[str, Any], model: nn.Module, model_type: str):
-        """
-        Initialize the model exporter.
-        
-        Args:
-            config: Model configuration dictionary
-            model: PyTorch model to export
-            model_type: Type of model ('htdemucs', 'bs_roformer', 'mel_band_roformer', etc.)
-        """
-        self.config = config
-        self.model = model
-        self.model_type = model_type
-        self.device = torch.device('cuda' if torch.cuda.is_available() else 'cpu')
-        self.model.to(self.device)
-        self.model.eval()
-        
-        if model_type == 'htdemucs':
-            self.preprocessor = HTDemucs_processor(config)
-        elif model_type == 'bs_roformer':
-            self.preprocessor = BS_roformer_processor(**dict(config.model))
-        elif model_type == 'mel_band_roformer':
-            self.preprocessor = Mel_band_roformer_processor(**dict(config.model))
-        else:
-            self.preprocessor = STFT(config.audio)
 
-    def _get_input_shape(self) -> tuple:
-        """
-        Determine input shape based on model type and configuration.
-        """
-        if self.model_type == 'htdemucs':
-            chunk_size = self.config.training.samplerate * self.config.training.segment
-            return (1, 2, chunk_size)
-        else:
-            chunk_size = self.config.audio.chunk_size
-            return (1, 2, chunk_size)
+def export_model_to_onnx(config, model, model_type, output_path, opset_version=None, device='cpu', *,
+                         optimization='off', group_size=4, shape_mode='dynamic',
+                         export_chunk_size=None, batch_size=None, quantization='none', ffn_only=False):
+    if opset_version is None:
+        opset_version = DEFAULT_ONNX_OPSET_VERSION
+    require_onnx_support(opset_version)
+    options = dict(optimization=optimization, group_size=group_size, shape_mode=shape_mode,
+                   export_chunk_size=export_chunk_size, batch_size=batch_size)
+    if quantization == 'none':
+        return _export_fp32(config, model, model_type, output_path, opset_version, device, **options)
 
-    def _create_dummy_input(self) -> torch.Tensor:
-        """
-        Create dummy input tensor for ONNX export.
-        """
-        input_shape = self._get_input_shape()
-        return torch.randn(input_shape, device=self.device)
+    from convert_onnx_precision import QUANTIZATION_BITS, convert_precision
+    from optimize_onnx import optimize_graph
 
-    def _preprocess_input(self, x: torch.Tensor) -> torch.Tensor:
-        """
-        Preprocess input tensor according to model type.
-        """
-        if self.model_type == 'htdemucs':
-            # For HTDemucs, we need both raw audio and STFT representation
-            stft_repr = self.preprocessor.stft(x)
-            return stft_repr, x
-        else:
-            # For other models, just return STFT representation
-            return self.preprocessor.stft(x)
+    if quantization not in QUANTIZATION_BITS:
+        raise ValueError(f'Unknown quantization: {quantization}')
+    if optimization != 'safe':
+        raise ValueError('Quantized export requires --optimization safe')
+    output_dir = os.path.dirname(output_path) or '.'
+    os.makedirs(output_dir, exist_ok=True)
+    with temporary_directory(output_dir) as tmp:
+        fp32 = os.path.join(tmp, 'fp32.onnx')
+        optimized = os.path.join(tmp, 'optimized.onnx')
+        _export_fp32(config, model, model_type, fp32, opset_version, device, **options)
+        optimize_graph(fp32, optimized, opset_version=opset_version)
+        return convert_precision(optimized, output_path, quantization=quantization,
+                                 ffn_only=ffn_only, opset_version=opset_version)
 
-    def export(self, output_path: str, opset_version: int = 17) -> None:
-        """
-        Export the model to ONNX format.
-        
-        Args:
-            output_path: Path to save the ONNX model
-            opset_version: ONNX opset version to use
-        """
-        dummy_input = self._create_dummy_input()
-        if self.model_type == 'htdemucs':
-            if self.config.inference.batch_size > 1:
-                stft_repr, raw_audio = self._preprocess_input(dummy_input)
-                torch.onnx.export(
-                    self.model,
-                    (stft_repr, raw_audio),
-                    output_path,
-                    export_params=True,
-                    opset_version=opset_version,
-                    do_constant_folding=True,
-                    input_names=['stft_input', 'raw_audio'],
-                    output_names=['output_x', 'output_xt'],
-                    dynamic_axes={
-                        'stft_input': {0: 'batch_size'},
-                        'raw_audio': {0: 'batch_size'},
-                        'output_x': {0: 'batch_size'},
-                        'output_xt': {0: 'batch_size'}
-                    }
-                )
-            else:
-                stft_repr, raw_audio = self._preprocess_input(dummy_input)
-                torch.onnx.export(
-                    self.model,
-                    (stft_repr, raw_audio),
-                    output_path,
-                    export_params=True,
-                    opset_version=opset_version,
-                    do_constant_folding=True,
-                    input_names=['stft_input', 'raw_audio'],
-                    output_names=['output_x', 'output_xt']
-                )
-        else:
-            if self.config.inference.batch_size > 1:
-                stft_repr = self._preprocess_input(dummy_input)
-                torch.onnx.export(
-                    self.model,
-                    stft_repr,
-                    output_path,
-                    export_params=True,
-                    opset_version=opset_version,
-                    do_constant_folding=True,
-                    input_names=['input'],
-                    output_names=['output'],
-                    dynamic_axes={
-                        'input': {0: 'batch_size'},
-                        'output': {0: 'batch_size'}
-                    }
-                )
-            else:
-                stft_repr = self._preprocess_input(dummy_input)
-                torch.onnx.export(
-                    self.model,
-                    stft_repr,
-                    output_path,
-                    export_params=True,
-                    opset_version=opset_version,
-                    do_constant_folding=True,
-                    input_names=['input'],
-                    output_names=['output']
-                )
-        
-        onnx_model = onnx.load(output_path)
-        onnx.checker.check_model(onnx_model)
-        
-        ort_session = onnxruntime.InferenceSession(output_path)
-        
-        if self.model_type == 'htdemucs':
-            ort_inputs = {
-                'stft_input': stft_repr.cpu().numpy(),
-                'raw_audio': raw_audio.cpu().numpy()
-            }
-        else:
-            ort_inputs = {ort_session.get_inputs()[0].name: stft_repr.cpu().numpy()}
-            
-        ort_outputs = ort_session.run(None, ort_inputs)
-        
-        with torch.no_grad():
-            if self.model_type == 'htdemucs':
-                torch_output = self.model(stft_repr, raw_audio)
-            else:
-                torch_output = self.model(stft_repr)
-        
-        if self.model_type == 'htdemucs':
-            np.testing.assert_allclose(
-                torch_output[0].cpu().numpy(),
-                ort_outputs[0],
-                rtol=5e-1,
-                atol=1e-1
-            )
-            np.testing.assert_allclose(
-                torch_output[1].cpu().numpy(),
-                ort_outputs[1],
-                rtol=5e-1,
-                atol=1e-1
-            )
-        else:
-            np.testing.assert_allclose(
-                torch_output.cpu().numpy(),
-                ort_outputs[0],
-                rtol=5e-1,
-                atol=1e-1
-            )
-        
-        print(f"Model successfully exported to {output_path}")
 
-def export_model_to_onnx(
-    config: Dict[str, Any],
-    model: nn.Module,
-    model_type: str,
-    output_path: str,
-    opset_version: int = 12
-) -> None:
-    """
-    Helper function to export a model to ONNX format.
-    
-    Args:
-        config: Model configuration dictionary
-        model: PyTorch model to export
-        model_type: Type of model ('htdemucs', 'bs_roformer', 'mel_band_roformer', etc.)
-        output_path: Path to save the ONNX model
-        opset_version: ONNX opset version to use
-    """
-    exporter = ModelExporter(config, model, model_type)
-    exporter.export(output_path, opset_version)
+@torch.no_grad()
+def _export_fp32(config, model, model_type, output_path, opset_version, device, *,
+                 optimization, group_size, shape_mode, export_chunk_size, batch_size):
+    import onnx
+    if model_type == 'scnet_roformer' and shape_mode != 'static':
+        raise ValueError('SCNet-Roformer requires --shape_mode static')
+    roformer = model_type == 'bs_roformer'
+    output_path = os.fspath(output_path)
+    os.makedirs(os.path.dirname(output_path) or '.', exist_ok=True)
+    model = model.to(device=device, dtype=torch.float32).eval()
+    if shape_mode not in ('static', 'dynamic'):
+        raise ValueError('shape_mode must be static or dynamic')
+    processor = make_processor(config, model_type)
+    dynamic = shape_mode == 'dynamic'
+    size = export_chunk_size if export_chunk_size is not None else chunk_size(config)
+    # Short examples limit the attention buffers used during export.
+    if roformer and dynamic and export_chunk_size is None:
+        size = min(size, 65536)
+    batch = batch_size if batch_size is not None else 1
+    if size <= 0 or batch <= 0:
+        raise ValueError('chunk and batch size must be positive')
+    x = processor.stft(torch.randn(batch, 2, size, device=device))
+    time_axis = 1
+    export_input = x
+    dynamic_shapes = None
+    if dynamic:
+        # torch.export specializes example dimensions of size one.
+        if batch == 1:
+            export_input = x.expand(2, *x.shape[1:]).contiguous()
+        # A named dynamic hint lets Dynamo infer bounds imposed by CUDA kernels.
+        axes = {0: 'batch'}
+        if roformer:
+            axes[time_axis] = torch.export.Dim('time_frames', min=1)
+        dynamic_shapes = (axes,)
+    model, report = optimize_model(model, model_type, mode=optimization, group_size=group_size)
+    if roformer and (dynamic or optimization == 'safe'):
+        prepare_positions(model, x.shape[time_axis], static_time=not dynamic, precompute=optimization == 'safe')
+    print('Structural optimization:', report)
+    time_attention = ([attention.attend for time, _ in model.layers
+                       for attention, _ in time.layers] if roformer else [])
+    program = torch.onnx.export(model, (export_input,), input_names=['input'], output_names=['output'],
+                                opset_version=opset_version, dynamo=True,
+                                dynamic_shapes=dynamic_shapes, optimize=True)
+    require_opset(program.model.opset_imports.get(''), opset_version, 'Exporter output')
+    if roformer:
+        from bound_onnx_attention import bound_time_attention
+        from convert_onnx_precision import BOUNDED_ATTENTION_METADATA
 
-def parse_args():
-    parser = argparse.ArgumentParser(description='Export PyTorch model to ONNX format')
-    parser.add_argument('--model_type', type=str, required=True,
-                      help='Type of model (htdemucs, bs_roformer, mel_band_roformer, etc.)')
-    parser.add_argument('--config_path', type=str, required=True,
-                      help='Path to model configuration file')
-    parser.add_argument('--checkpoint_path', type=str, required=True,
-                      help='Path to model checkpoint')
-    parser.add_argument('--output_path', type=str, required=True,
-                      help='Path to save the ONNX model')
-    parser.add_argument('--opset_version', type=int, default=17,
-                      help='ONNX opset version to use')
-    parser.add_argument('--force_cpu', action='store_true',
-                      help='Force CPU usage even if CUDA is available')
-    parser.add_argument("--lora_checkpoint", type=str, default='', 
-                      help="Initial checkpoint to LoRA weights")
-    return parser.parse_args()
+        with temporary_directory(os.path.dirname(output_path) or '.') as tmp:
+            unbounded_path = os.path.join(tmp, 'unbounded.onnx')
+            program.save(unbounded_path, external_data=False)
+            graph = onnx.load(unbounded_path)
+            count = bound_time_attention(graph, len(model.band_split.dim_inputs), len(time_attention))
+            entry = graph.metadata_props.add()
+            entry.key, entry.value = BOUNDED_ATTENTION_METADATA, '1'
+            onnx.save(graph, output_path)
+            print(f'Grouped {count} time attention nodes in pairs of bands')
+    else:
+        program.save(output_path, external_data=False)
+    onnx.checker.check_model(output_path)
+    print(f'Exported: {output_path}')
+
 
 def main():
-    args = parse_args()
-    
-    device = "cpu" if args.force_cpu else ("cuda" if torch.cuda.is_available() else "cpu")
-    print(f"Using device: {device}")
-    
-    model, config = get_model_from_config(f"my_{args.model_type}", args.config_path)
-    
-    args.start_check_point = args.checkpoint_path
-    load_start_checkpoint(args, model, type_='inference')
-    
-    
-    os.makedirs(os.path.dirname(args.output_path), exist_ok=True)
-    
-    export_model_to_onnx(
-        config=config,
-        model=model,
-        model_type=args.model_type,
-        output_path=args.output_path,
-        opset_version=args.opset_version
-    )
+    from convert_onnx_precision import QUANTIZATION_BITS
 
-if __name__ == "__main__":
+    p = argparse.ArgumentParser(description=__doc__)
+    p.add_argument('--model_type', choices=MODEL_TYPES, required=True)
+    p.add_argument('--config_path', required=True)
+    p.add_argument('--checkpoint_path', required=True)
+    p.add_argument('--output_path', required=True, help='Output path with a suffix applied when quantizing')
+    p.add_argument('--opset_version', type=int, default=DEFAULT_ONNX_OPSET_VERSION)
+    p.add_argument('--force_cpu', action='store_true')
+    p.add_argument('--optimization', choices=['off', 'safe'], default='off')
+    p.add_argument('--group_size', type=int, default=4)
+    p.add_argument('--shape_mode', choices=['static', 'dynamic'], default='dynamic')
+    p.add_argument('--chunk_size', type=int)
+    p.add_argument('--batch_size', type=int)
+    p.add_argument('--quantization', choices=('none', *QUANTIZATION_BITS), default='none',
+                   help='Quantize selected projection weights (requires --optimization safe)')
+    p.add_argument('--ffn_only', action='store_true', help='Quantize only feed-forward weights')
+    args = p.parse_args()
+    if args.quantization != 'none' and args.optimization != 'safe':
+        p.error('quantized export requires --optimization safe')
+    config = load_config(args.model_type, args.config_path)
+    device = 'cpu' if args.force_cpu or not torch.cuda.is_available() else 'cuda'
+    model = load_core(args.model_type, config, args.checkpoint_path)
+    export_model_to_onnx(config, model, args.model_type, args.output_path, args.opset_version, device,
+                         optimization=args.optimization, group_size=args.group_size,
+                         shape_mode=args.shape_mode, export_chunk_size=args.chunk_size,
+                         batch_size=args.batch_size, quantization=args.quantization, ffn_only=args.ffn_only)
+
+
+if __name__ == '__main__':
     main()
