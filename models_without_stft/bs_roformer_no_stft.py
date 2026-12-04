@@ -56,7 +56,7 @@ class BSRoformer(Module):
                 )
             )
             for attention, _ in tran_modules[0].layers:
-                attention.attend.num_bands = len(freqs_per_bands)
+                attention.attend.use_matmul = True
             tran_modules.append(
                 Transformer(
                     depth=freq_transformer_depth,

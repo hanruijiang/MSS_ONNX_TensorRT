@@ -76,15 +76,27 @@ def _export_fp32(config, model, model_type, output_path, opset_version, device, 
     if roformer and (dynamic or optimization == 'safe'):
         prepare_positions(model, x.shape[time_axis], static_time=not dynamic, precompute=optimization == 'safe')
     print('Structural optimization:', report)
+    time_attention = ([attention.attend for time, _ in model.layers
+                       for attention, _ in time.layers] if roformer else [])
     program = torch.onnx.export(model, (export_input,), input_names=['input'], output_names=['output'],
                                 opset_version=opset_version, dynamo=True,
                                 dynamic_shapes=dynamic_shapes, optimize=True)
     require_opset(program.model.opset_imports.get(''), opset_version, 'Exporter output')
     if roformer:
+        from bound_onnx_attention import bound_time_attention
         from convert_onnx_precision import BOUNDED_ATTENTION_METADATA
 
-        program.model.metadata_props[BOUNDED_ATTENTION_METADATA] = '1'
-    program.save(output_path, external_data=False)
+        with temporary_directory(os.path.dirname(output_path) or '.') as tmp:
+            unbounded_path = os.path.join(tmp, 'unbounded.onnx')
+            program.save(unbounded_path, external_data=False)
+            graph = onnx.load(unbounded_path)
+            count = bound_time_attention(graph, len(model.band_split.dim_inputs), len(time_attention))
+            entry = graph.metadata_props.add()
+            entry.key, entry.value = BOUNDED_ATTENTION_METADATA, '1'
+            onnx.save(graph, output_path)
+            print(f'Grouped {count} time attention nodes in pairs of bands')
+    else:
+        program.save(output_path, external_data=False)
     onnx.checker.check_model(output_path)
     print(f'Exported: {output_path}')
 

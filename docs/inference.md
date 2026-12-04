@@ -28,6 +28,10 @@ For BS Roformer, `--chunk_size 131072 --batch_size 1` reduces memory use. Apply 
 
 `convert_onnx_precision.py` preserves the input opset. `--fuse_attention` converts eligible opset 23+ patterns to ONNX Attention with FP32 softmax. BS Roformer exports retain grouped attention.
 
+For BS Roformer exports, mixed-precision conversion uses FP16 for QKV layout,
+rotary-position calculations and Softmax. Normalization remains FP32. FP16
+values can also pass through `Reshape` and `Transpose` without conversion.
+
 Pass `--quantization int8` or `--quantization int4` to `export_to_onnx.py` with
 `--optimization safe`, or to `convert_onnx_precision.py` with an optimized FP32
 ONNX input. The converter uses symmetric blocks of 64 and ONNX Runtime's

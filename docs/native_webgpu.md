@@ -25,8 +25,9 @@ python convert_onnx_precision.py --input weights/bs_optimized_fp32.onnx --output
 `optimize_onnx.py` applies ORT BASIC and ONNX shape inference.
 
 Mixed precision converts Conv, ConvTranspose, MatMul, Gemm, bias additions and
-selected activation kernels to FP16. Graph I/O, normalization, softmax and the
-position tables remain FP32. Use `--keep_op` or `--keep_node` to keep selected compute kernels in FP32.
+selected activation kernels to FP16. For BS RoFormer, softmax also runs in
+FP16. Graph I/O, normalization and position tables remain FP32. Use `--keep_op`
+or `--keep_node` to keep selected compute kernels in FP32.
 
 See the [precision guide](inference.md#precision-conversion-and-weight-quantization) for weight quantization options.
 

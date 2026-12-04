@@ -60,30 +60,13 @@ class Attend(nn.Module):
         super().__init__()
         self.attn_dropout = nn.Dropout(dropout)
         self.use_matmul = False
-        self.num_bands = None
 
     def _matmul_attention(self, q, k, v, scale):
         sim = torch.matmul(q * scale, k.transpose(-1, -2))
         return torch.matmul(self.attn_dropout(sim.softmax(dim=-1)), v)
 
-    def _time_attention(self, q, k, v, scale):
-        # Separate batch and band axes. Each band still attends over all frames.
-        q = q.unflatten(0, (-1, self.num_bands))
-        k = k.unflatten(0, (-1, self.num_bands))
-        v = v.unflatten(0, (-1, self.num_bands))
-        groups = []
-        for start in range(0, self.num_bands, 2):
-            stop = min(start + 2, self.num_bands)
-            context = self._matmul_attention(q[:, start:stop].flatten(0, 1),
-                                             k[:, start:stop].flatten(0, 1),
-                                             v[:, start:stop].flatten(0, 1), scale)
-            groups.append(context.unflatten(0, (-1, stop - start)))
-        return concat_in_groups(groups, dim=1).flatten(0, 1)
-
     def forward(self, q, k, v):
         scale = q.shape[-1] ** -0.5
-        if self.num_bands is not None:
-            return self._time_attention(q, k, v, scale)
         if self.use_matmul:
             return self._matmul_attention(q, k, v, scale)
         sim = einsum('b h i d, b h j d -> b h i j', q, k) * scale
@@ -135,6 +118,7 @@ class Attention(Module):
         super().__init__()
         self.heads = heads
         dim_inner = heads * dim_head
+        self.dim_inner = dim_inner
 
         self.rotary_embed = rotary_embed
         self.attend = Attend(dropout=dropout)
@@ -153,10 +137,12 @@ class Attention(Module):
         x = self.norm(x)
 
         if hasattr(self, 'to_qkv_gate'):
-            qkv, gates = self.to_qkv_gate(x).split([self.to_qkv_gate.out_features - self.heads, self.heads], dim=-1)
+            q, k, v, gates = self.to_qkv_gate(x).split(
+                [self.dim_inner, self.dim_inner, self.dim_inner, self.heads], dim=-1)
         else:
-            qkv, gates = self.to_qkv(x), self.to_gates(x)
-        q, k, v = rearrange(qkv, 'b n (qkv h d) -> qkv b h n d', qkv=3, h=self.heads)
+            q, k, v = self.to_qkv(x).split(self.dim_inner, dim=-1)
+            gates = self.to_gates(x)
+        q, k, v = (rearrange(t, 'b n (h d) -> b h n d', h=self.heads) for t in (q, k, v))
 
         if getattr(self.rotary_embed, 'export_rotary', False):
             q, k = rotate(q, k, self.rotary_embed)

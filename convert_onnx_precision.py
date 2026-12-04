@@ -14,12 +14,14 @@ from onnx_opset import require_model_opset, require_onnx_support
 
 
 FP16_OPS = {'Conv', 'ConvTranspose', 'MatMul', 'Gemm', 'Gelu', 'Relu', 'Tanh', 'Sigmoid'}
+FP16_LAYOUT_OPS = {'Concat', 'Reshape', 'Transpose'}
 QUANTIZATION_BITS = {'int8': 8, 'int4': 4}
 QUANTIZATION_BLOCK_SIZE = 64
 ATTENTION_MIN_OPSET = 23
 BOUNDED_ATTENTION_METADATA = 'mss.bounded_attention'
 ATTENTION_LAYOUT_OPS = {'Cast', 'Flatten', 'Gather', 'Identity', 'Reshape', 'Slice', 'Split',
                         'Squeeze', 'Transpose', 'Unsqueeze'}
+QKV_ROPE_OPS = (ATTENTION_LAYOUT_OPS - {'Cast'}) | {'Add', 'Concat', 'Div', 'Mul', 'Neg', 'Sub'}
 
 
 def _matches(node, op):
@@ -218,6 +220,26 @@ def _attention_projection_targets(graph, weights):
     return targets
 
 
+def _qkv_rope_nodes(graph):
+    """Find the layout and RoPE paths feeding decomposed attention inputs."""
+    producers = {name: node for node in graph.node for name in node.output}
+    pending = []
+    for context, _, score, _ in _attention_matmuls(graph, producers):
+        pending.extend((*score.input, context.input[1]))
+    seen, result = set(), set()
+    while pending:
+        value = pending.pop()
+        if value in seen:
+            continue
+        seen.add(value)
+        node = producers.get(value)
+        if node is None or node.domain or node.op_type not in QKV_ROPE_OPS:
+            continue
+        result.update(node.output)
+        pending.extend(node.input)
+    return result
+
+
 def _single_band_targets(graph, weights, tensors):
     targets = set()
     for node in graph.node:
@@ -339,12 +361,15 @@ def convert_precision(source, output, *, blocked_ops=(), blocked_nodes=(), fuse_
     types = {name: tensor.elem_type for name, tensor in tensors.items()}
     types.update({t.name: t.data_type for t in graph.initializer})
     ops = FP16_OPS - set(blocked_ops)
+    # BS Roformer also uses FP16 Softmax.
+    if bounded_attention and 'Softmax' not in blocked_ops:
+        ops.add('Softmax')
     blocked = set(blocked_nodes)
     nodes, half, weights = [], {}, []
     generated_casts = set()
     original_nodes = list(graph.node)
-    # Keep FP32 normalization, positional encoding and softmax; only compute
-    # kernels receive half inputs. Reuse half values across adjacent kernels.
+    # Keep normalization in FP32. On BS Roformer graphs, propagate FP16 from
+    # the QKV projection through its layout and rotary operations.
     used = {name for node in original_nodes for name in (*node.input, *node.output)}
     used.update(types)
 
@@ -361,6 +386,7 @@ def convert_precision(source, output, *, blocked_ops=(), blocked_nodes=(), fuse_
     if fuse_attention and not replacements:
         raise ValueError('No eligible attention found; use a safe FP32 export and check keep filters')
     targets = dict.fromkeys(_linear_targets(graph), bits) if bits else {}
+    qkv_rope = _qkv_rope_nodes(graph) if bounded_attention else set()
     if bits and not ffn_only:
         extra_targets = (_attention_projection_targets(graph, initializers)
                          | _single_band_targets(graph, initializers, tensors))
@@ -393,6 +419,43 @@ def convert_precision(source, output, *, blocked_ops=(), blocked_nodes=(), fuse_
         if replacement is not None:
             prefix, node, crop = replacement
             nodes.extend(prefix)
+        float_inputs = [i for i, name in enumerate(node.input)
+                        if name and types.get(name) == TensorProto.FLOAT]
+        # Propagate FP16 across layout operators while preserving FP32 consumers.
+        if (node.domain in ('', 'ai.onnx') and node.op_type in FP16_LAYOUT_OPS
+                and node.op_type not in blocked_ops and node.name not in blocked
+                and float_inputs and len(node.output) == 1
+                and types.get(node.output[0]) == TensorProto.FLOAT
+                and all(node.input[i] in half for i in float_inputs)):
+            out = node.output[0]
+            for i in float_inputs:
+                node.input[i] = half[node.input[i]]
+            target = unique(out + '_fp16')
+            node.output[0] = target
+            nodes.append(node)
+            half[out] = target
+            nodes.append(helper.make_node('Cast', [target], [out], to=TensorProto.FLOAT))
+            generated_casts.add(out)
+            continue
+        if (any(out in qkv_rope for out in node.output) and node.op_type not in blocked_ops
+                and node.name not in blocked
+                and any(name in half for name in node.input)
+                and all(types.get(name) == TensorProto.FLOAT for name in node.output if name)):
+            for i, name in enumerate(node.input):
+                if name and types.get(name) == TensorProto.FLOAT:
+                    node.input[i] = as_half(name)
+            outputs = list(node.output)
+            for i, out in enumerate(outputs):
+                if out:
+                    node.output[i] = unique(out + '_fp16')
+            nodes.append(node)
+            for out, target in zip(outputs, node.output):
+                if out:
+                    half[out] = target
+                    nodes.append(helper.make_node('Cast', [target], [out], to=TensorProto.FLOAT))
+                    generated_casts.add(out)
+            converted += 1
+            continue
         bias_add = (node.op_type == 'Add' and 'Add' not in blocked_ops
                     and any(name in half for name in node.input)
                     and any(name in initializers for name in node.input))
